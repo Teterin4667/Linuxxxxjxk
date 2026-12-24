@@ -1,0 +1,164 @@
+name: Build LinuxEmu IPA
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Create project files
+        run: |
+          mkdir -p Sources web
+
+          cat > project.yml <<'YAML'
+          name: LinuxEmu
+          options:
+            bundleIdPrefix: com.example
+          targets:
+            LinuxEmu:
+              type: application
+              platform: iOS
+              deploymentTarget: "16.0"
+              sources:
+                - path: Sources
+                - path: web
+                  type: folder
+                  buildPhase: resources
+              info:
+                path: Info.plist
+                properties:
+                  UILaunchScreen: {}
+              settings:
+                PRODUCT_BUNDLE_IDENTIFIER: com.example.linuxemu
+          YAML
+
+          cat > Sources/App.swift <<'SWIFT'
+          import SwiftUI
+          import WebKit
+
+          @main
+          struct LinuxEmuApp: App {
+              var body: some Scene {
+                  WindowGroup { LinuxView() }
+              }
+          }
+
+          struct LinuxView: UIViewRepresentable {
+              func makeUIView(context: Context) -> WKWebView {
+                  let config = WKWebViewConfiguration()
+                  config.setURLSchemeHandler(BundleHandler(), forURLScheme: "app")
+                  let view = WKWebView(frame: .zero, configuration: config)
+                  view.load(URLRequest(url: URL(string: "app://local/index.html")!))
+                  return view
+              }
+              func updateUIView(_ uiView: WKWebView, context: Context) {}
+          }
+
+          final class BundleHandler: NSObject, WKURLSchemeHandler {
+              func webView(_ webView: WKWebView, start task: WKURLSchemeTask) {
+                  guard let url = task.request.url,
+                        let root = Bundle.main.resourceURL?.appendingPathComponent("web"),
+                        let data = try? Data(contentsOf: root.appendingPathComponent(url.path))
+                  else {
+                      task.didFailWithError(URLError(.fileDoesNotExist))
+                      return
+                  }
+                  let types = ["html": "text/html", "js": "text/javascript", "wasm": "application/wasm"]
+                  let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: [
+                      "Content-Type": types[url.pathExtension] ?? "application/octet-stream",
+                      "Content-Length": String(data.count)
+                  ])!
+                  task.didReceive(response)
+                  task.didReceive(data)
+                  task.didFinish()
+              }
+              func webView(_ webView: WKWebView, stop task: WKURLSchemeTask) {}
+          }
+          SWIFT
+
+          cat > web/index.html <<'HTML'
+          <!DOCTYPE html>
+          <html>
+          <head>
+          <meta charset="utf-8">
+          <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1">
+          <style>
+            body { margin:0; height:100dvh; display:flex; flex-direction:column; background:#000; color:#0f0; font:12px Menlo,monospace; }
+            #out { flex:1; overflow:auto; white-space:pre-wrap; word-break:break-all; margin:0; padding:8px; }
+            form { display:flex; gap:4px; padding:6px; }
+            input { flex:1; min-width:0; font:16px Menlo,monospace; background:#111; color:#0f0; border:1px solid #333; }
+          </style>
+          </head>
+          <body>
+          <pre id="out">Загрузка Linux...</pre>
+          <form id="f">
+            <input id="in" autocapitalize="off" autocorrect="off" autocomplete="off" spellcheck="false">
+            <button>&#9166;</button>
+            <button type="button" id="ctrlc">^C</button>
+          </form>
+          <script src="libv86.js"></script>
+          <script>
+          const out = document.getElementById("out"), input = document.getElementById("in");
+          const emu = new V86({
+            wasm_path: "v86.wasm",
+            memory_size: 128 * 1024 * 1024,
+            bios: { url: "seabios.bin" },
+            vga_bios: { url: "vgabios.bin" },
+            bzimage: { url: "linux.bin" },
+            cmdline: "console=ttyS0 tsc=reliable mitigations=off random.trust_cpu=on",
+            autostart: true
+          });
+
+          let text = out.textContent, pending = false;
+          emu.add_listener("serial0-output-byte", byte => {
+            const c = String.fromCharCode(byte);
+            if (c === "\r") return;
+            text = c === "\b" ? text.slice(0, -1) : text + c;
+            if (pending) return;
+            pending = true;
+            requestAnimationFrame(() => {
+              text = text.replace(/\x1b\[[0-9;?]*[A-Za-z]/g, "").slice(-20000);
+              out.textContent = text;
+              out.scrollTop = out.scrollHeight;
+              pending = false;
+            });
+          });
+
+          document.getElementById("f").onsubmit = e => {
+            e.preventDefault();
+            emu.serial0_send(input.value + "\n");
+            input.value = "";
+          };
+          document.getElementById("ctrlc").onclick = () => emu.serial0_send("\x03");
+          </script>
+          </body>
+          </html>
+          HTML
+
+      - name: Download emulator
+        run: |
+          cd web
+          curl -fLO https://unpkg.com/v86/build/libv86.js
+          curl -fLO https://unpkg.com/v86/build/v86.wasm
+          curl -fLO https://raw.githubusercontent.com/copy/v86/master/bios/seabios.bin
+          curl -fLO https://raw.githubusercontent.com/copy/v86/master/bios/vgabios.bin
+          curl -fL -o linux.bin https://i.copy.sh/buildroot-bzimage68.bin
+
+      - name: Build IPA
+        run: |
+          brew install xcodegen
+          xcodegen
+          xcodebuild -project LinuxEmu.xcodeproj -scheme LinuxEmu -configuration Release \
+            -sdk iphoneos -derivedDataPath build CODE_SIGNING_ALLOWED=NO
+          mkdir -p Payload
+          cp -r build/Build/Products/Release-iphoneos/LinuxEmu.app Payload/
+          zip -r LinuxEmu.ipa Payload
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: LinuxEmu
+          path: LinuxEmu.ipa
