@@ -1,0 +1,197 @@
+
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SecretLink Decrypt</title>
+<style>
+*{box-sizing:border-box}
+body{
+  margin:0;min-height:100vh;padding:20px;
+  display:flex;align-items:center;justify-content:center;
+  background:#080d18;color:white;
+  font-family:-apple-system,BlinkMacSystemFont,sans-serif
+}
+.card{
+  width:100%;max-width:440px;padding:26px;
+  background:#111a2b;border:1px solid #25334b;
+  border-radius:22px
+}
+h1{margin:0 0 8px;font-size:27px}
+.sub{color:#91a1bb;margin-bottom:25px}
+label{display:block;margin:16px 0 8px;color:#c5d0e2}
+textarea,input{
+  width:100%;padding:14px;border-radius:12px;
+  border:1px solid #34445f;background:#091222;
+  color:white;font-size:15px;outline:none
+}
+textarea{height:115px;resize:vertical}
+button{
+  width:100%;padding:15px;margin-top:16px;
+  border:0;border-radius:12px;background:#3478f6;
+  color:white;font-size:16px;font-weight:600
+}
+#status{margin-top:15px;color:#aabbd4;word-break:break-word}
+#blocked{text-align:center}
+#blocked h2{color:#ff7373}
+#blocked p{color:#aabbd4;line-height:1.5}
+.modal{
+  display:none;position:fixed;inset:0;background:#000c;
+  align-items:center;justify-content:center;padding:18px;z-index:10
+}
+.modalBox{
+  width:min(520px,100%);height:min(720px,85vh);
+  background:#111a2b;border:1px solid #34445f;
+  border-radius:18px;overflow:hidden;
+  display:flex;flex-direction:column
+}
+.modalTop{
+  height:48px;display:flex;align-items:center;
+  justify-content:flex-end;padding:0 12px;background:#172238
+}
+.close{
+  width:36px;height:36px;margin:0;padding:0;
+  border-radius:50%;background:#293750;font-size:22px
+}
+iframe{width:100%;height:100%;border:0;background:white}
+.hint{padding:10px;text-align:center;color:#91a1bb;font-size:12px}
+</style>
+</head>
+<body>
+
+<div class="card" id="app" style="display:none">
+  <h1>SecretLink</h1>
+  <div class="sub">iOS Decryption System</div>
+
+  <label>Encrypted link</label>
+  <textarea id="token" placeholder="Вставь зашифрованную ссылку..."></textarea>
+
+  <label>Password</label>
+  <input id="password" type="password" placeholder="Введите пароль">
+
+  <button onclick="decrypt()">Decrypt</button>
+
+  <button id="show" onclick="showSite()" style="display:none;background:#176044">
+    Show website
+  </button>
+
+  <div id="status"></div>
+</div>
+
+<div class="card" id="blocked" style="display:none">
+  <h1>SecretLink</h1>
+  <h2>Access denied</h2>
+  <p>Доступ разрешён только с iPhone или iPad.</p>
+  <p id="deviceInfo"></p>
+</div>
+
+<div class="modal" id="modal">
+  <div class="modalBox">
+    <div class="modalTop">
+      <button class="close" onclick="closeSite()">×</button>
+    </div>
+    <iframe id="siteFrame" sandbox="allow-forms allow-scripts allow-popups"></iframe>
+    <div class="hint">SecretLink Viewer</div>
+  </div>
+</div>
+
+<script>
+function checkDevice(){
+  const ua=navigator.userAgent||"";
+  const platform=navigator.platform||"";
+
+  const isIOS=/iPhone|iPad|iPod/i.test(ua) ||
+    (platform==="MacIntel" && navigator.maxTouchPoints>1);
+
+  const allowed=isIOS;
+
+  document.getElementById("app").style.display=allowed?"block":"none";
+  document.getElementById("blocked").style.display=allowed?"none":"block";
+
+  document.getElementById("deviceInfo").textContent=
+    "Устройство: "+(isIOS?"Apple / iOS":"Не поддерживается");
+
+  return allowed;
+}
+
+const enc=new TextEncoder();
+const dec=new TextDecoder();
+let decryptedURL="";
+
+function fromBase64URL(s){
+  s=s.replace(/-/g,"+").replace(/_/g,"/");
+  s+="=".repeat((4-s.length%4)%4);
+  return Uint8Array.from(atob(s),c=>c.charCodeAt(0));
+}
+
+async function deriveKey(password,salt){
+  const material=await crypto.subtle.importKey(
+    "raw",enc.encode(password),"PBKDF2",false,["deriveKey"]
+  );
+  return crypto.subtle.deriveKey(
+    {name:"PBKDF2",salt,iterations:600000,hash:"SHA-256"},
+    material,
+    {name:"AES-GCM",length:256},
+    false,
+    ["decrypt"]
+  );
+}
+
+async function decrypt(){
+  const status=document.getElementById("status");
+  const token=document.getElementById("token").value.trim();
+  const password=document.getElementById("password").value;
+
+  decryptedURL="";
+  document.getElementById("show").style.display="none";
+
+  try{
+    if(!checkDevice())throw new Error("Устройство не поддерживается");
+    if(!globalThis.crypto?.subtle)throw new Error("Web Crypto недоступен");
+
+    const data=fromBase64URL(token);
+    if(data.length<48)throw new Error("Неверный формат");
+    if(dec.decode(data.slice(0,4))!=="SL01")
+      throw new Error("Неверный формат SecretLink");
+
+    const salt=data.slice(4,20);
+    const iv=data.slice(20,32);
+    const ciphertext=data.slice(32);
+
+    const key=await deriveKey(password,salt);
+    const plain=await crypto.subtle.decrypt(
+      {name:"AES-GCM",iv,additionalData:enc.encode("SecretLink:v1")},
+      key,ciphertext
+    );
+
+    const url=dec.decode(plain);
+    const parsed=new URL(url);
+
+    if(!["http:","https:"].includes(parsed.protocol))
+      throw new Error("Разрешены только HTTP и HTTPS");
+
+    decryptedURL=parsed.href;
+    status.textContent="Ссылка успешно расшифрована.";
+    document.getElementById("show").style.display="block";
+
+  }catch(e){
+    status.textContent="Ошибка: неверный пароль или повреждённая ссылка.";
+  }
+}
+
+function showSite(){
+  if(!decryptedURL||!checkDevice())return;
+  document.getElementById("siteFrame").src=decryptedURL;
+  document.getElementById("modal").style.display="flex";
+}
+
+function closeSite(){
+  document.getElementById("modal").style.display="none";
+  document.getElementById("siteFrame").src="about:blank";
+}
+
+checkDevice();
+</script>
+</body>
+</html>
